@@ -1,0 +1,12 @@
+out/
+*.py
+*.c
+*.o
+*.a
+*.so
+*.dSYM/
+.DS_Store
+__pycache__/
+index.js
+index.wasm
+test.nii.gz

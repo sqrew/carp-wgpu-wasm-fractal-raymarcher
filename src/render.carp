@@ -1,0 +1,291 @@
+(load "WGPU.carp")
+(load "WGPURender.carp")
+
+; Load modular stack for WGSL snippets
+(load "../../carp-sdf/sdf.carp")
+(load "../../carp-raymarch/raymarch.carp")
+(load "../../carp-render/visibility.carp")
+(load "../carp-gamecam/camera.carp")
+
+(use WGPU)
+(use WGPURender)
+(use Camera)
+
+(deftype Renderer [
+  pipeline (Ptr WGPURenderPipelineWrapper)
+  u-buffer (Ptr WGPUUniformBufferWrapper)
+  bind-group WGPUBindGroup
+])
+
+(def shader-wgsl
+  (str*
+    "struct Uniforms { 
+        time: f32, 
+        width: f32, 
+        height: f32, 
+        _pad0: f32,
+        cam_pos: vec4<f32>, 
+        cam_dir: vec4<f32>
+    }
+    @group(0) @binding(0) var<uniform> u: Uniforms;
+
+    "
+    Sdf.Wgsl.plane "\n"
+    Raymarch.Wgsl.core "\n"
+    Visibility.Wgsl.core "\n"
+    
+    "
+    fn rotateY(p: vec3<f32>, a: f32) -> vec3<f32> {
+        let c = cos(a); let s = sin(a);
+        return vec3<f32>(c * p.x + s * p.z, p.y, c * p.z - s * p.x);
+    }
+
+    fn sdBox(p: vec3<f32>, b: vec3<f32>) -> f32 {
+        let q = abs(p) - b;
+        return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+    }
+
+    fn palette(t: f32) -> vec3<f32> {
+        let a = vec3<f32>(0.5, 0.5, 0.5);
+        let b = vec3<f32>(0.5, 0.5, 0.5);
+        let c = vec3<f32>(1.0, 1.0, 1.0);
+        let d = vec3<f32>(0.263, 0.416, 0.557);
+        return a + b * cos(6.28318 * (c * t + d));
+    }
+
+    // --- 2D Skybox Fractals ---
+
+    fn mandelbrot_sky(c: vec2<f32>) -> f32 {
+        var z = vec2<f32>(0.0);
+        let max_iter = 32u;
+        for (var i = 0u; i < max_iter; i++) {
+            if (dot(z, z) > 4.0) { return f32(i) / f32(max_iter); }
+            z = vec2<f32>(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
+        }
+        return 1.0;
+    }
+
+    fn julia_sky(start_z: vec2<f32>, c: vec2<f32>) -> f32 {
+        var z = start_z;
+        let max_iter = 32u;
+        for (var i = 0u; i < max_iter; i++) {
+            if (dot(z, z) > 4.0) { return f32(i) / f32(max_iter); }
+            z = vec2<f32>(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
+        }
+        return 1.0;
+    }
+
+    fn burning_ship_sky(c: vec2<f32>) -> f32 {
+        var z = vec2<f32>(0.0);
+        let max_iter = 32u;
+        for (var i = 0u; i < max_iter; i++) {
+            if (dot(z, z) > 4.0) { return f32(i) / f32(max_iter); }
+            let abs_z = abs(z);
+            z = vec2<f32>(abs_z.x * abs_z.x - abs_z.y * abs_z.y, 2.0 * abs_z.x * abs_z.y) + c;
+        }
+        return 1.0;
+    }
+
+    fn newton_sky(start_z: vec2<f32>, t: f32) -> f32 {
+        var z = start_z;
+        let a = vec2<f32>(0.5 + 0.3 * sin(t * 0.7), 0.2 + 0.4 * cos(t * 0.9));
+        let b = vec2<f32>(-0.8 + 0.6 * cos(t * 1.1), 0.3 + 0.5 * sin(t * 0.8));
+        for (var i = 0u; i < 24u; i++) {
+            let z2 = vec2<f32>(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y);
+            let z3 = vec2<f32>(z2.x * z.x - z2.y * z.y, z2.x * z.y + z2.y * z.x);
+            let fz = z3 + vec2<f32>(a.x * z2.x - a.y * z2.y, a.x * z2.y + a.y * z2.x) + b;
+            let dfz = vec2<f32>(3.0, 0.0) * z2 + vec2<f32>(2.0, 0.0) * vec2<f32>(a.x * z.x - a.y * z.y, a.x * z.y + a.y * z.x);
+            let dfz_mag = dot(dfz, dfz);
+            if (dfz_mag < 0.0001) { break; }
+            let div = vec2<f32>(fz.x * dfz.x + fz.y * dfz.y, fz.y * dfz.x - fz.x * dfz.y) / dfz_mag;
+            let z_next = z - div;
+            if (dot(z_next - z, z_next - z) < 0.0001) { break; }
+            z = z_next;
+        }
+        return fract(atan2(z.y, z.x) / 6.283185 + 0.5);
+    }
+
+    fn worldSDF(p_in: vec3<f32>) -> f32 {
+        let r2 = dot(p_in, p_in);
+        let R = 30.0;
+        let R2 = R * R;
+        
+        // Spherical inversion: maps coordinate space inside out
+        let p_inv = p_in * (R2 / max(r2, 0.001));
+        
+        // Evaluate KIFS on the inverted coordinate space
+        let global_scale = 10.0;
+        var p = p_inv / global_scale;
+        var s = 1.0;
+        let scale_factor = 2.0;
+        
+        let t_offset = 0.08 * sin(u.time * 0.15);
+        let offset = vec3<f32>(1.15 + t_offset, 0.85 + t_offset, 1.35);
+        
+        for (var i = 0; i < 7; i++) {
+            p = abs(p);
+            if (p.x < p.y) { let temp = p.x; p.x = p.y; p.y = temp; }
+            if (p.x < p.z) { let temp = p.x; p.x = p.z; p.z = temp; }
+            if (p.y < p.z) { let temp = p.y; p.y = p.z; p.z = temp; }
+            
+            p.x = p.x * scale_factor - offset.x;
+            p.y = p.y * scale_factor - offset.y;
+            p.z = p.z * scale_factor - offset.z;
+            s *= scale_factor;
+            
+            let rot_angle = 0.04 * sin(u.time * 0.1 + p.y * 0.08);
+            p = rotateY(p, rot_angle);
+        }
+        
+        let column = sdBox(p, vec3<f32>(0.6, 5.0, 0.6));
+        let d_fractal = (column / s) * global_scale;
+        
+        // Correct distance metric back to world space: d_world = d_inverted * (r2 / R2)
+        // Bound by the inside of the sphere of radius R
+        let d_sphere = R - length(p_in);
+        return min(d_sphere, d_fractal * (r2 / R2));
+    }
+
+    fn worldMaterial(p_in: vec3<f32>) -> i32 {
+        return 0;
+    }
+
+    struct VertexOutput {
+        @builtin(position) position: vec4<f32>,
+        @location(0) uv: vec2<f32>,
+    }
+
+    @vertex
+    fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
+        var pos = array<vec2<f32>, 3>(
+            vec2<f32>(-1.0, -1.0),
+            vec2<f32>( 3.0, -1.0),
+            vec2<f32>(-1.0,  3.0)
+        );
+        var out: VertexOutput;
+        out.position = vec4<f32>(pos[vi], 0.0, 1.0);
+        out.uv = (pos[vi] + 1.0) * 0.5;
+        return out;
+    }
+
+    @fragment
+    fn fs_main(frag_in: VertexOutput) -> @location(0) vec4<f32> {
+        let aspect = u.width / u.height;
+        let uv_orig = (frag_in.uv * 2.0 - 1.0);
+        let ro = u.cam_pos.xyz;
+        let front = normalize(u.cam_dir.xyz);
+        let right = normalize(cross(front, vec3<f32>(0.0, 1.0, 0.0)));
+        let up = cross(right, front);
+        let rd = normalize(uv_orig.x * right + uv_orig.y * up + front * 1.5);
+        
+        let hit = march(ro, rd, 100u, 300.0, 0.01, 0.001, 0.01);
+        let sun_dir = normalize(vec3<f32>(0.0, 0.1, -1.0));
+        
+        // --- Fractal Skybox Projection ---
+        let theta = atan2(rd.z, rd.x);
+        let phi = asin(rd.y);
+        let uv_sky = vec2<f32>(theta / 3.14159265, phi / 1.5707963);
+        
+        let cycle = fract(u.time * 0.015); // Cycles fractals dynamically
+        var sky_val = 0.0;
+        if (cycle < 0.25) {
+            sky_val = mandelbrot_sky(uv_sky * 2.5 - vec2<f32>(0.5, 0.0));
+        } else if (cycle < 0.5) {
+            let julia_c = vec2<f32>(-0.4 + 0.6 * sin(u.time * 0.05), 0.6 + 0.2 * cos(u.time * 0.075));
+            sky_val = julia_sky(uv_sky * 3.0, julia_c);
+        } else if (cycle < 0.75) {
+            sky_val = burning_ship_sky(uv_sky * 2.5 - vec2<f32>(0.45, 0.5));
+        } else {
+            sky_val = newton_sky(uv_sky * 3.5, u.time);
+        }
+        
+        let background = palette(sky_val + u.time * 0.03) * 0.45;
+        
+        if (hit.hit) {
+            let n = hit.normal;
+            let p = hit.p;
+            
+            // Spherical inversion for color orbit calculation
+            let r2 = dot(p, p);
+            let R = 30.0;
+            let R2 = R * R;
+            let p_inv = p * (R2 / max(r2, 0.001));
+            
+            let global_scale = 10.0;
+            var fp = p_inv / global_scale;
+            var orbit = 0.0;
+            let scale_factor = 2.0;
+            let t_offset = 0.08 * sin(u.time * 0.15);
+            let offset = vec3<f32>(1.15 + t_offset, 0.85 + t_offset, 1.35);
+            
+            for (var i = 0; i < 6; i++) {
+                fp = abs(fp);
+                if (fp.x < fp.y) { let t = fp.x; fp.x = fp.y; fp.y = t; }
+                if (fp.x < fp.z) { let t = fp.x; fp.x = fp.z; fp.z = t; }
+                if (fp.y < fp.z) { let t = fp.y; fp.y = fp.z; fp.z = t; }
+                
+                fp.x = fp.x * scale_factor - offset.x;
+                fp.y = fp.y * scale_factor - offset.y;
+                fp.z = fp.z * scale_factor - offset.z;
+                
+                let rot_angle = 0.04 * sin(u.time * 0.1 + fp.y * 0.08);
+                fp = rotateY(fp, rot_angle);
+                
+                orbit += length(fp);
+            }
+            
+            // Cyberpunk/Neon palette orbit mapping
+            let norm_orbit = orbit / 6.0;
+            let base_color = palette(norm_orbit * 0.1 + u.time * 0.04) * 1.5;
+            
+            let s = shadow(p + n * 0.02, sun_dir, 0.02, 150.0, 8.0, 16u, 0.01);
+            let ao = ambientOcclusion(p, n, 0.15, 4u);
+            let fog = 1.0 - exp(-hit.t * 0.015);
+            
+            // Add subtle neon structural grid lines
+            let grid = step(0.96, fract(p.x * 2.0)) + step(0.96, fract(p.y * 2.0)) + step(0.96, fract(p.z * 2.0));
+            let final_color = mix(base_color, vec3<f32>(0.0, 1.0, 0.9), grid * 0.35);
+            
+            return vec4<f32>(mix(final_color * s * ao, background, fog), 1.0);
+        }
+        return vec4<f32>(background, 1.0);
+    }
+"))
+
+(defmodule Renderer
+  (defn create [ctx format]
+    (match (WGPURender.create-uniform-buffer ctx 48)
+      (Result.Error e) (Result.Error (str* "Uniform failed: " e))
+      (Result.Success ub)
+        (match (WGPURender.create-pipeline ctx &shader-wgsl "vs_main" "fs_main" &format)
+          (Result.Error e) (do (WGPURender.free-uniform-buffer ub) (Result.Error (str* "Pipeline failed: " e)))
+          (Result.Success pipe)
+            (match (WGPURender.create-render-uniform-bind-group ctx pipe ub)
+              (Result.Error e) (do (WGPURender.free-pipeline pipe) (WGPURender.free-uniform-buffer ub) (Result.Error (str* "Bind group failed: " e)))
+              (Result.Success bg)
+                (Result.Success (Renderer.init pipe ub bg))))))
+
+  (defn update-uniforms! [ctx ren time width height cam-pos cam-dir]
+    (let [data [ (Double.to-float time)
+                 (Double.to-float (Double.from-int width))
+                 (Double.to-float (Double.from-int height))
+                 0.0f
+                 (Double.to-float @(Vector3.x cam-pos))
+                 (Double.to-float @(Vector3.y cam-pos))
+                 (Double.to-float @(Vector3.z cam-pos))
+                 1.0f
+                 (Double.to-float @(Vector3.x cam-dir))
+                 (Double.to-float @(Vector3.y cam-dir))
+                 (Double.to-float @(Vector3.z cam-dir))
+                 0.0f ]]
+      (WGPURender.update-uniform-buffer ctx @(Renderer.u-buffer ren) &data)))
+
+  (defn draw [surf ctx ren]
+    (match (WGPURender.begin-frame surf ctx)
+      (Result.Error _) ()
+      (Result.Success frame)
+        (do
+          (WGPURender.run-pass frame @(Renderer.pipeline ren) @(Renderer.bind-group ren) (Maybe.Nothing))
+          (WGPURender.end-frame frame surf ctx)
+          (WGPURender.free-frame frame))))
+)
